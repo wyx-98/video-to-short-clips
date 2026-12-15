@@ -43,6 +43,16 @@
 
 `发布记录.md` 每条记录成片文件、标题、账号、状态、时间、可见性、保存权限、商品名称及 ID、锚点标题、作品或草稿位置和备注。
 
+核验后可用 `clip.py status --record-pub` 将结果同步到 `project.json`。作品文件、平台和账号相同时会更新对应记录。下例的账号、文件、标题和状态请换成实际值。
+
+```bash
+python3 "$SKILL/scripts/clip.py" status --work-dir . --record-pub \
+  --platform douyin --account "账号名" --file "vertical/clip1.mp4" \
+  --title "作品标题" --status "审核中" --note "作品位置和商品核验结果"
+```
+
+命令入口及项目目录用法见[命令与参数](../commands.md)。
+
 ## 门槛与佣金参考
 
 **核验记录（2026-12-15）**　本次仅离线核对原文，原始平台核验日期不详，以下历史数值未获在线确认，不能据此判断当前权限、费用或收益。

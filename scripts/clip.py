@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -278,10 +279,10 @@ def chinese_fonts(config):
     return list(dict.fromkeys(matches)), warnings
 
 
-def check_tool(path, flags):
+def check_tool(path, flags, *, cwd=None, timeout=0.6):
     try:
         result = subprocess.run(
-            [path, *flags], capture_output=True, text=True, errors="replace", timeout=0.6,
+            [path, *flags], cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return "", "检查超时"
@@ -585,6 +586,187 @@ def prepare_outputs(directory, names):
             raise ValueError(f"输出路径不是普通文件（{target}）")
 
 
+def probe_fetch_video(video):
+    if not shutil.which("ffprobe"):
+        raise ValueError("未找到 ffprobe，请自行安装 FFmpeg 并将其加入 PATH")
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,width,height,duration:stream_disposition=attached_pic:"
+         "format=duration,format_name:format_tags=major_brand", "-of", "json", str(video)],
+        check=True, stdout=subprocess.PIPE,
+    )
+    info = json.loads(result.stdout)
+    streams = info.get("streams", [])
+    picture = next((stream for stream in streams if stream.get("codec_type") == "video"
+                    and not stream.get("disposition", {}).get("attached_pic")), None)
+    if not picture:
+        raise ValueError(f"文件没有可用的视频流（{video}）")
+    if not any(stream.get("codec_type") == "audio" for stream in streams):
+        raise ValueError(f"文件缺少音轨（{video}）")
+    width, height = picture.get("width", 0), picture.get("height", 0)
+    if min(width, height) <= 0:
+        raise ValueError(f"无法读取有效的视频宽高（{video}）")
+    container = info.get("format", {})
+    for value in (picture.get("duration"), container.get("duration")):
+        if value in (None, "N/A"):
+            continue
+        duration = Decimal(value)
+        if duration.is_finite() and duration > 0:
+            is_mp4 = (video.suffix.lower() == ".mp4"
+                      and "mp4" in container.get("format_name", "").split(",")
+                      and container.get("tags", {}).get("major_brand", "").strip() != "qt")
+            return float(duration), f"{width}x{height}", is_mp4
+    raise ValueError(f"无法读取有效的视频时长（{video}）")
+
+
+def stage_mp4(video, target, *, move=False):
+    duration, size, is_mp4 = probe_fetch_video(video)
+    if is_mp4:
+        if move:
+            os.replace(video, target)
+        else:
+            shutil.copyfile(video, target)
+    else:
+        if not shutil.which("ffmpeg"):
+            raise ValueError("转封装需要 ffmpeg，请自行安装 FFmpeg 并将其加入 PATH")
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(video),
+             "-map", "0:V:0", "-map", "0:a:0", "-c", "copy", str(target)],
+        )
+        if result.returncode:
+            raise ValueError(f"无法无损转封装为 MP4（{video.name}），请提供兼容 MP4 的音视频")
+        duration, size, _ = probe_fetch_video(target)
+    return duration, size
+
+
+def fetch_bilibili(args, staging):
+    cookies = args.cookies
+    settings = config_path()
+    if cookies is None:
+        configured = read_config(settings).get("cookies_path")
+        if configured is not None:
+            cookies = local_path(settings.parent, configured)
+    if cookies is not None:
+        cookies = Path(cookies).expanduser().resolve()
+        if not cookies.is_file():
+            raise ValueError(f"找不到 B 站 Cookie 文件（{cookies}）")
+        if args.keep_cookies and cookies == staging.parent / ".cookies_netscape.txt":
+            raise ValueError("保留路径与原始 Cookie 相同，请更换输出目录")
+    command = script_command("bili_fetch.py", options={
+        "url": args.source, "out_dir": staging, "qn": args.qn,
+        "cookies": cookies, "keep_cookies": args.keep_cookies,
+    })
+    result = subprocess.run(command, stdout=subprocess.PIPE, encoding="utf-8", errors="replace",
+                            env=os.environ | {"PYTHONIOENCODING": "utf-8"})
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    fields = ("bvid", "page", "cid", "title", "owner", "duration", "quality", "size")
+    start = re.search(r"^\{", result.stdout, re.M)
+    if not start:
+        raise ValueError("bili_fetch.py 未输出视频元信息")
+    info, _ = json.JSONDecoder().raw_decode(result.stdout, start.start())
+    if not all(key in info for key in fields):
+        raise ValueError("bili_fetch.py 输出的视频元信息不完整")
+    return {"type": "bilibili", **{key: info[key] for key in fields}}
+
+
+def fetch_ytdlp(args, staging):
+    executable = shutil.which("yt-dlp")
+    if not executable:
+        raise ValueError("未找到 yt-dlp，请自行安装并将其加入 PATH")
+    executable = str(Path(executable).absolute())
+    _, error = check_tool(executable, ("--ignore-config", "--version"), cwd=staging, timeout=5)
+    if error:
+        raise ValueError(f"yt-dlp 无法运行（{error}），请自行安装或检查 PATH")
+    command = [executable, "--ignore-config", "--no-playlist", "-f",
+               "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "--merge-output-format", "mp4",
+               "--write-info-json", "-o", str(staging / "source.%(ext)s")]
+    if args.cookies is not None:
+        cookies = Path(args.cookies).expanduser().resolve()
+        if not cookies.is_file():
+            raise ValueError(f"找不到 yt-dlp Cookie 文件（{cookies}）")
+        command.extend(["--cookies", str(cookies)])
+    subprocess.run(command + [args.source], cwd=staging, check=True)
+    info = read_object(staging / "source.info.json")
+    videos = [path for path in staging.glob("source.*") if path.is_file()
+              and path.stem == "source" and path.suffix not in (".part", ".ytdl")]
+    if len(videos) != 1:
+        raise ValueError("yt-dlp 未生成唯一的视频文件，请提供单条视频链接")
+    duration, _ = stage_mp4(videos[0], staging / "full.mp4", move=True)
+    return {"type": "yt-dlp", **{key: info.get(key) for key in
+                                 ("extractor", "id", "title", "uploader")},
+            "duration": info.get("duration") if info.get("duration") is not None else duration}
+
+
+def save_fetch(directory, staging, names, project):
+    # 在替换前检查所有目标，并为多文件更新保留旧产物供失败时恢复。
+    prepare_outputs(directory, names)
+    backups = staging / "previous"
+    backups.mkdir()
+    for name in names:
+        old = directory / name
+        if old.exists():
+            try:
+                os.link(old, backups / name)
+            except OSError:
+                shutil.copy2(old, backups / name)
+    replaced = []
+    try:
+        for name in names:
+            os.replace(staging / name, directory / name)
+            replaced.append(name)
+        write_object(directory / "project.json", project)
+    except BaseException:
+        for name in reversed(replaced):
+            old = backups / name
+            if old.exists():
+                os.replace(old, directory / name)
+            else:
+                (directory / name).unlink()
+        raise
+
+
+def fetch(args):
+    value = nonempty(args.source, "--source")
+    remote = value.lower().startswith(("http://", "https://"))
+    bvid = r"BV[0-9A-Za-z]{10}"
+    video = None if remote or re.fullmatch(bvid, value) else Path(value).expanduser().resolve()
+    directory = Path(args.out_dir).expanduser().resolve()
+    target = directory / "full.mp4"
+    prepare_outputs(directory, ["project.json"])
+    project = read_project(directory / "project.json")
+    with tempfile.TemporaryDirectory(prefix=".clip-fetch-", dir=directory) as temp:
+        staging = Path(temp)
+        names = ["full.mp4"]
+        if video is not None and video.is_file():
+            if target.exists() and video.samefile(target):
+                duration, size, _ = probe_fetch_video(video)
+                names.clear()
+            else:
+                duration, size = stage_mp4(video, staging / target.name)
+            source = {"type": "local", "path": str(video), "duration": duration, "size": size}
+        else:
+            host = (urlsplit(value).hostname or "").rstrip(".") if remote else ""
+            if re.search(bvid, value) or host == "bilibili.com" or host.endswith(".bilibili.com"):
+                source = fetch_bilibili(args, staging)
+                names.append("audio.m4s")
+                if (staging / ".cookies_netscape.txt").is_file():
+                    names.append(".cookies_netscape.txt")
+            elif host:
+                source = fetch_ytdlp(args, staging)
+            else:
+                raise ValueError(f"请提供已有的本地视频文件、BV 号或 HTTP(S) 视频链接（{value}）")
+        project["source"] = source
+        project["steps"].setdefault("fetch", {}).update(
+            state="done", updated_at=datetime.now(timezone.utc).isoformat(),
+        )
+        save_fetch(directory, staging, names, project)
+    if source["type"] != "bilibili":
+        print(json_text(source))
+    print(f"已就绪 {target}")
+    return 0
+
+
 def cover(args):
     from PIL import Image
 
@@ -640,7 +822,7 @@ def frames(args):
     return 0
 
 
-def run_script(script, positional=(), options=None, cwd=None):
+def script_command(script, positional=(), options=None):
     command = [sys.executable, str(SCRIPTS / script), *map(str, positional)]
     for key, value in (options or {}).items():
         flag = "--" + key.replace("_", "-")
@@ -650,7 +832,11 @@ def run_script(script, positional=(), options=None, cwd=None):
             command.extend([flag, *map(str, value)])
         elif value is not None and value is not False:
             command.append(f"{flag}={value}")
-    code = subprocess.run(command, cwd=cwd).returncode
+    return command
+
+
+def run_script(script, positional=(), options=None, cwd=None):
+    code = subprocess.run(script_command(script, positional, options), cwd=cwd).returncode
     return code if code >= 0 else 128 - code
 
 
@@ -752,6 +938,14 @@ def make_parser():
     add_style_options(preset)
     actions.add_parser("preset-delete", help="删除样式预设").add_argument("name")
     settings.set_defaults(handler=config_command)
+
+    source = commands.add_parser("fetch", help="从 B 站、其他网站或本地文件准备母版")
+    source.add_argument("--source", required=True, help="视频链接、BV 号或已有视频文件路径")
+    source.add_argument("--out-dir", default=".")
+    source.add_argument("--cookies", help="本地 Cookie 文件路径")
+    source.add_argument("--qn", type=int, default=80, help="B 站清晰度，默认 80")
+    source.add_argument("--keep-cookies", action="store_true", help="保留转换后的 B 站 Cookie")
+    source.set_defaults(handler=fetch)
 
     status = commands.add_parser("status", help="查看项目产物或记录进度与发布")
     group = status.add_mutually_exclusive_group()
