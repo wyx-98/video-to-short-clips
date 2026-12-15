@@ -17,6 +17,7 @@ transcript.*
 subs_checked.json
 fixes.json
 clips.json
+project.json
 选片方案.md
 进度.md
 发布记录.md
