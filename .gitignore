@@ -1,0 +1,34 @@
+# 登录文件、接口响应与本地配置
+cookies*.txt
+cookies*.json
+.cookies_netscape.txt
+play.json
+.env
+.env.*
+
+# 原片、音轨、字幕与渲染临时文件
+*.mp4
+*.m4s
+*.mov
+*.wav
+*.srt
+v_*_title.png
+transcript.*
+subs_checked.json
+fixes.json
+clips.json
+选片方案.md
+进度.md
+发布记录.md
+clips/
+vertical/
+covers/
+frames/
+*素材/
+
+# Python 与系统文件
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+venv/

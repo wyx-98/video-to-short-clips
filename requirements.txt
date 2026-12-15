@@ -1,0 +1,4 @@
+# Python 3.10+
+# 系统依赖为 ffmpeg（含 libx264、qtrle、AAC）、ffprobe、curl 和中文字体。
+# 本地转写另选一个后端，macOS Apple Silicon 推荐 mlx-whisper，其他平台推荐 faster-whisper。
+Pillow>=10.0.0
